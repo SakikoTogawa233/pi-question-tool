@@ -116,7 +116,9 @@ pull request.
 
 - [pi coding agent](https://github.com/badlogic/pi-mono) (tested with >= 0.83)
 - Node 20+ (pi's own requirement)
-- An interactive TTY (the tools require TUI mode; in print/RPC/JSON mode they
+- An interactive TTY or dialog-capable RPC frontend (in TUI mode the tools
+  use custom components; in RPC mode with `hasUI` they fall back to
+  `select()` / `input()`; in print/JSON mode or RPC without `hasUI` they
   return an error result instead of prompting)
 
 ## License
