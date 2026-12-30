@@ -8,8 +8,9 @@
  *   questionnaire — one or more questions, with a tab bar for navigating
  *                   between questions and a summary submit screen.
  *
- * Both tools build a full custom TUI via `ctx.ui.custom()` and return the
- * selected answers to the model.
+ * Both tools build a full custom TUI via `ctx.ui.custom()` in TUI mode, fall
+ * back to `ctx.ui.select()` / `ctx.ui.input()` when `ctx.mode === "rpc"` and
+ * `ctx.hasUI` is true, and return the selected answers to the model.
  *
  * Install:  pi install npm:pi-question-tool
  * Try it:   pi -e ./extensions/index.ts
@@ -17,7 +18,7 @@
  * The implementation is adapted from the official pi extension examples
  * (`examples/extensions/question.ts` and `questionnaire.ts`).
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	Editor,
 	type EditorTheme,
@@ -51,6 +52,170 @@ function makeWrappers(renderWidth: number) {
 		}
 	}
 	return { addWrapped, addWrappedWithPrefix };
+}
+
+const OTHER_OPTION_LABEL = "Type something.";
+const OPTION_MATCH_NONE = -1;
+const OPTION_MATCH_AMBIGUOUS = -2;
+
+type RpcOption = OptionWithDesc & { value?: string };
+
+function formatRpcOption(opt: OptionWithDesc, index: number, prefix = `${index + 1}. `): string {
+	const labeled = `${prefix}${opt.label}`;
+	return opt.description ? `${labeled} - ${opt.description}` : labeled;
+}
+
+function buildRpcChoices(options: RpcOption[]): string[] {
+	// Reserve every option's raw and trimmed label/value so no displayed choice
+	// can collide with another option's bare label, value, or formatted choice.
+	const owners = new Map<string, Set<number>>();
+	const addOwner = (key: string, index: number) => {
+		let set = owners.get(key);
+		if (!set) {
+			set = new Set<number>();
+			owners.set(key, set);
+		}
+		set.add(index);
+	};
+	for (let i = 0; i < options.length; i++) {
+		const opt = options[i];
+		for (const raw of [opt.label, opt.value]) {
+			if (raw !== undefined) {
+				addOwner(raw, i);
+				addOwner(raw.trim(), i);
+			}
+		}
+	}
+
+	const tryFormatAll = (makePrefix: (i: number) => string): string[] | null => {
+		const choices: string[] = [];
+		const used = new Set<string>();
+		for (let i = 0; i < options.length; i++) {
+			const candidate = formatRpcOption(options[i], i, makePrefix(i));
+			for (const key of [candidate, candidate.trim()]) {
+				if (used.has(key)) return null;
+				const keyOwners = owners.get(key);
+				if (keyOwners && (keyOwners.size > 1 || !keyOwners.has(i))) return null;
+			}
+			choices.push(candidate);
+			used.add(candidate);
+			used.add(candidate.trim());
+		}
+		return choices;
+	};
+
+	const prefixes: Array<(i: number) => string> = [
+		(i) => `${i + 1}. `,
+		(i) => `[${i + 1}] `,
+		(i) => `#${i + 1}: `,
+	];
+	for (const makePrefix of prefixes) {
+		const result = tryFormatAll(makePrefix);
+		if (result) return result;
+	}
+	let suffix = 2;
+	while (true) {
+		const result = tryFormatAll((i) => `[${i + 1}#${suffix}] `);
+		if (result) return result;
+		suffix++;
+	}
+}
+
+function canUseRpcUI(ctx: ExtensionContext): boolean {
+	return ctx.mode === "rpc" && ctx.hasUI;
+}
+
+function pickRpcOtherChoice(options: RpcOption[], choices: string[]): string {
+	const reserved = new Set<string>();
+	for (let i = 0; i < options.length; i++) {
+		const opt = options[i];
+		for (const candidate of [choices[i], opt.label, opt.value]) {
+			if (candidate !== undefined) {
+				reserved.add(candidate);
+				reserved.add(candidate.trim());
+			}
+		}
+	}
+	if (!reserved.has(OTHER_OPTION_LABEL)) return OTHER_OPTION_LABEL;
+	const base = `${OTHER_OPTION_LABEL} (custom)`;
+	if (!reserved.has(base)) return base;
+	let suffix = 2;
+	while (reserved.has(`${OTHER_OPTION_LABEL} (custom ${suffix})`)) {
+		suffix++;
+	}
+	return `${OTHER_OPTION_LABEL} (custom ${suffix})`;
+}
+
+function findRpcOptionMatches(
+	options: RpcOption[],
+	choices: string[],
+	candidate: string,
+	trimOptions: boolean,
+): number[] {
+	const matches = new Set<number>();
+	const norm = (s: string) => (trimOptions ? s.trim() : s);
+	for (let i = 0; i < options.length; i++) {
+		const opt = options[i];
+		if (
+			norm(choices[i]) === candidate ||
+			norm(opt.label) === candidate ||
+			(opt.value !== undefined && norm(opt.value) === candidate)
+		) {
+			matches.add(i);
+		}
+	}
+	return Array.from(matches);
+}
+
+function resolveRpcOptionIndex(options: RpcOption[], choices: string[], rawChoice: string): number {
+	const exactMatches = findRpcOptionMatches(options, choices, rawChoice, false);
+	if (exactMatches.length === 1) return exactMatches[0];
+	if (exactMatches.length > 1) return OPTION_MATCH_AMBIGUOUS;
+
+	const trimmedMatches = findRpcOptionMatches(options, choices, rawChoice.trim(), true);
+	if (trimmedMatches.length === 1) return trimmedMatches[0];
+	if (trimmedMatches.length > 1) return OPTION_MATCH_AMBIGUOUS;
+	return OPTION_MATCH_NONE;
+}
+
+async function promptRpcChoice<T extends RpcOption>(
+	ctx: ExtensionContext,
+	title: string,
+	options: T[],
+	allowOther: boolean,
+	signal: AbortSignal | undefined,
+): Promise<{ option: T; wasCustom: false; index: number } | { answer: string; wasCustom: true } | null> {
+	const choices = buildRpcChoices(options);
+	const otherChoice = allowOther ? pickRpcOtherChoice(options, choices) : undefined;
+	if (otherChoice !== undefined) {
+		choices.push(otherChoice);
+	}
+	if (choices.length === 0) return null;
+
+	const choice = await ctx.ui.select(title, choices, { signal });
+	if (typeof choice !== "string") return null;
+
+	const trimmed = choice.trim();
+	if (!trimmed) return null;
+
+	// otherChoice is guaranteed disjoint from every option's formatted choice,
+	// label, and value (both raw and trimmed).
+	if (otherChoice !== undefined && trimmed === otherChoice) {
+		// Empty placeholder lets RPC frontends pair this follow-up input with the sentinel choice.
+		const input = await ctx.ui.input(title, "", { signal });
+		const custom = typeof input === "string" ? input.trim() : "";
+		if (!custom) return null;
+		return { answer: custom, wasCustom: true };
+	}
+
+	// Match exact untrimmed values across all formats before trimmed fallback,
+	// and cancel on collisions instead of silently picking the wrong option.
+	const matchedIndex = resolveRpcOptionIndex(options, choices, choice);
+	if (matchedIndex >= 0) {
+		return { option: options[matchedIndex], wasCustom: false, index: matchedIndex + 1 };
+	}
+	if (matchedIndex === OPTION_MATCH_AMBIGUOUS || !allowOther) return null;
+	return { answer: trimmed, wasCustom: true };
 }
 
 // ===========================================================================
@@ -162,8 +327,9 @@ export default function (pi: ExtensionAPI) {
 		parameters: QuestionParams,
 		executionMode: "sequential",
 
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			if (ctx.mode !== "tui") {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const useRpc = canUseRpcUI(ctx);
+			if (ctx.mode !== "tui" && !useRpc) {
 				return {
 					content: [{ type: "text", text: "Error: UI not available (running in non-interactive mode)" }],
 					details: {
@@ -181,14 +347,23 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			const allOptions: DisplayOption[] = [...params.options, { label: "Type something.", isOther: true }];
+			const allOptions: DisplayOption[] = [...params.options, { label: OTHER_OPTION_LABEL, isOther: true }];
 
-			// Hide the working spinner while the question UI is open: a tall custom UI
-			// pushes the spinner above the viewport, and its 80ms ticks trigger a full
-			// screen redraw each time (pi-tui #4785) — visible as violent flicker.
-			ctx.ui.setWorkingVisible(false);
-			const result = await ctx.ui
-				.custom<{ answer: string; wasCustom: boolean; index?: number } | null>(
+			let result: { answer: string; wasCustom: boolean; index?: number } | null;
+			if (useRpc) {
+				const picked = await promptRpcChoice(ctx, params.question, params.options, true, signal);
+				result = picked
+					? picked.wasCustom
+						? picked
+						: { answer: picked.option.label, wasCustom: false, index: picked.index }
+					: null;
+			} else {
+				// Hide the working spinner while the question UI is open: a tall custom UI
+				// pushes the spinner above the viewport, and its 80ms ticks trigger a full
+				// screen redraw each time (pi-tui #4785) — visible as violent flicker.
+				ctx.ui.setWorkingVisible(false);
+				result = await ctx.ui
+					.custom<{ answer: string; wasCustom: boolean; index?: number } | null>(
 					(tui, theme, _kb, done) => {
 					let optionIndex = 0;
 					let editMode = false;
@@ -319,6 +494,7 @@ export default function (pi: ExtensionAPI) {
 				},
 				)
 				.finally(() => ctx.ui.setWorkingVisible(true));
+			}
 
 			// Build simple options list for details
 			const simpleOptions = params.options.map((o) => o.label);
@@ -395,9 +571,11 @@ export default function (pi: ExtensionAPI) {
 		description:
 			"Ask the user one or more questions. Use for clarifying requirements, getting preferences, or confirming decisions. For single questions, shows a simple option list. For multiple questions, shows a tab-based interface.",
 		parameters: QuestionnaireParams,
+		executionMode: "sequential",
 
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			if (ctx.mode !== "tui") {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const useRpc = canUseRpcUI(ctx);
+			if (ctx.mode !== "tui" && !useRpc) {
 				return questionnaireErrorResult("Error: UI not available (running in non-interactive mode)");
 			}
 			if (params.questions.length === 0) {
@@ -411,13 +589,40 @@ export default function (pi: ExtensionAPI) {
 				allowOther: q.allowOther !== false,
 			}));
 
-			const isMulti = questions.length > 1;
-			const totalTabs = questions.length + 1; // questions + Submit
+			let result: QuestionnaireResult;
+			if (useRpc) {
+				const answers: Answer[] = [];
+				let cancelled = false;
+				for (let i = 0; i < questions.length; i++) {
+					const q = questions[i];
+					const header = params.questions[i].label?.trim();
+					const title = header ? `[${header}] ${q.prompt}` : q.prompt;
+					const picked = await promptRpcChoice(ctx, title, q.options, q.allowOther, signal);
+					if (!picked) {
+						cancelled = true;
+						break;
+					}
+					if (picked.wasCustom) {
+						answers.push({ id: q.id, value: picked.answer, label: picked.answer, wasCustom: true });
+					} else {
+						answers.push({
+							id: q.id,
+							value: picked.option.value,
+							label: picked.option.label,
+							wasCustom: false,
+							index: picked.index,
+						});
+					}
+				}
+				result = { questions, answers, cancelled };
+			} else {
+				const isMulti = questions.length > 1;
+				const totalTabs = questions.length + 1; // questions + Submit
 
-			// See the question tool for why the working spinner is hidden while open.
-			ctx.ui.setWorkingVisible(false);
-			const result = await ctx.ui
-				.custom<QuestionnaireResult>((tui, theme, _kb, done) => {
+				// See the question tool for why the working spinner is hidden while open.
+				ctx.ui.setWorkingVisible(false);
+				result = await ctx.ui
+					.custom<QuestionnaireResult>((tui, theme, _kb, done) => {
 				// State
 				let currentTab = 0;
 				let optionIndex = 0;
@@ -687,6 +892,7 @@ export default function (pi: ExtensionAPI) {
 				};
 				})
 				.finally(() => ctx.ui.setWorkingVisible(true));
+			}
 
 			if (result.cancelled) {
 				return {
